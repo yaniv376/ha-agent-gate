@@ -146,6 +146,29 @@ class RedactionTests(unittest.TestCase):
     def test_plain_text_unchanged(self):
         self.assertEqual(gate.redact_text("hello world"), ("hello world", 0))
 
+    def test_secret_helper_state_json(self):
+        val = "0123456789abcdef0123456789abcdef01234567"   # fake value
+        txt = ('{"entities":[{"entity_id":"input_text.my_service_token","friendly_name":"Token",'
+               '"state":"%s"},{"entity_id":"input_text.browse_path","state":"video"}]}' % val)
+        out, _ = gate.redact_text(txt)
+        self.assertNotIn(val, out)
+        self.assertIn('"state":"video"', out)
+
+    def test_secret_helper_state_first(self):
+        val = "fakevalue1234"
+        out, _ = gate.redact_text('{"state": "%s", "entity_id": "input_text.router_password"}' % val)
+        self.assertNotIn(val, out)
+
+    def test_secret_helper_yaml(self):
+        out, _ = gate.redact_text("entity_id: input_text.vault_api_key\nstate: fakeabcd1234\n")
+        self.assertNotIn("fakeabcd1234", out)
+
+    def test_other_entities_unchanged(self):
+        txt = '{"entity_id":"binary_sensor.gate_ssh","state":"off"}'
+        self.assertEqual(gate.redact_text(txt)[0], txt)
+        txt2 = '{"entity_id":"input_text.password_status","state":"unknown"}'
+        self.assertEqual(gate.redact_text(txt2)[0], txt2)
+
 
 class ApprovalExplanation(unittest.TestCase):
     def test_schema_has_explanation(self):

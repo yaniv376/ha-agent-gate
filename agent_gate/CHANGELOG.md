@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1
+
+- **Secret helpers stay hidden.** The state of an entity whose name says it
+  holds a secret (for example `input_text.my_service_token` or
+  `input_text.router_password`) is now hidden from the agent too. Until now
+  such a value was shown, because it is a bare string with no `token:` key next
+  to it. Other entities are not affected.
+
 ## 0.7.0
 
 - **Approval requests in plain words.** The phone notification for a held
