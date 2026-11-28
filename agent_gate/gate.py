@@ -60,7 +60,7 @@ except Exception:  # pragma: no cover - the image always has it
 # --------------------------------------------------------------------------
 # 1. config + state
 # --------------------------------------------------------------------------
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 OPTIONS_PATH = os.environ.get("GATE_OPTIONS", "/data/options.json")
 DATA_DIR = os.environ.get("GATE_DATA", "/data")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
@@ -952,6 +952,22 @@ REDACT_RULES = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b"), REDACT_MARK),                        # Google
     (re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_\-]{35}\b"), REDACT_MARK),                 # Telegram bot
     (re.compile(r"(?i)(https?://[^\s/]+:)([^\s@/]{3,})@"), r"\1" + REDACT_MARK + "@"),  # creds in URLs
+]
+# Entity states: a helper named like a secret (input_text.nas_mcp_token,
+# input_text.router_password ...) holds a bare value with no "token:" next to it,
+# so the rules above miss it. Hide the state of any entity whose object id names
+# a secret, in JSON and YAML-ish output, whichever of entity_id / state comes first.
+_SECRET_ENTITY = (r"[a-z_]+\.[a-z0-9_]*(?:token|password|passwd|secret|api_?key|"
+                  r"private_key|passphrase|credential)[a-z0-9_]*")
+_STATE_VALUE = (r"(?!(?:unknown|unavailable|none|null|\[redacted)[\"',}\s])"
+                r"[^\"',}\s][^\"',}\n]{3,}")
+REDACT_RULES += [
+    (re.compile(r'(?i)(["\']?entity_id["\']?\s*[:=]\s*["\']?' + _SECRET_ENTITY +
+                r'["\']?[^{}]{0,400}?["\']?\bstate["\']?\s*[:=]\s*["\']?)' + "(" + _STATE_VALUE + ")"),
+     r"\1" + REDACT_MARK),
+    (re.compile(r'(?i)(["\']?\bstate["\']?\s*[:=]\s*["\']?)(' + _STATE_VALUE +
+                r')(?=["\']?[^{}]{0,400}?["\']?entity_id["\']?\s*[:=]\s*["\']?' + _SECRET_ENTITY + r'\b)'),
+     r"\1" + REDACT_MARK),
 ]
 for _p in (OPT.get("redact_patterns") or []):
     try:
