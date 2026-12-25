@@ -363,6 +363,9 @@ Policy
   mention it (dashboards, labels, categories).
 - `destructive_patterns`: regular expressions (case-insensitive) that make a
   shell command need your approval.
+- `temp_dirs` (`/tmp`, `/share/agent_tmp`): deleting inside these folders runs
+  without asking and is logged. A `_to_delete` folder, a whole mount such as
+  `/share`, and a folder that is really a link are ignored here.
 
 Defences
 - `canary_enabled` (true), `canary_files`: the decoys.

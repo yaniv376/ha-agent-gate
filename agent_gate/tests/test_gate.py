@@ -21,7 +21,8 @@ with open(_OPTIONS, "w", encoding="utf-8") as f:
     json.dump({
         "upstream_mcp_url": "http://127.0.0.1:9583/private_upstream_path_123456",
         "protected_patterns": ["agent_gate"],
-        "destructive_patterns": [r"\brm\b", r"\bmv\b", r"\bdocker\b", r">\s*/"],
+        "destructive_patterns": [r"\brm\b", r"\brmdir\b", r"\bunlink\b", r"\bmv\b", r"\bdd\b",
+                                 r"\bchmod\b", r"\bdocker\b", r">\s*/"],
         "redact_secrets": True,
     }, f)
 os.environ["GATE_OPTIONS"] = _OPTIONS
@@ -202,13 +203,103 @@ class ApprovalExplanation(unittest.TestCase):
         gate.is_active = lambda key: True
         try:
             before = dict(gate.STATE["pending"])
-            res = gate.run_gate_tool("gate_run_command", {"command": "rm /tmp/gate_test_nothing"}) \
+            res = gate.run_gate_tool("gate_run_command", {"command": "rm /homeassistant/gate_test_nothing"}) \
                 if hasattr(gate, "run_gate_tool") else None
         finally:
             gate.is_active = old
         if res is not None:
             self.assertIn("explanation", json.dumps(res))
             self.assertEqual(gate.STATE["pending"], before)
+
+
+
+class NoApprovalTests(unittest.TestCase):
+    def setUp(self):
+        self.top = os.path.realpath(tempfile.mkdtemp(prefix="gate_na_"))
+        self.t, self.keep = os.path.join(self.top, "temp"), os.path.join(self.top, "keep")
+        os.makedirs(self.t + "/work")
+        os.makedirs(self.keep)
+        for p in (self.t + "/a.txt", self.t + "/work/b.txt", self.keep + "/precious.txt"):
+            open(p, "w").close()
+        self.old, gate.OPT["temp_dirs"] = gate.OPT.get("temp_dirs"), [self.t]
+
+    def tearDown(self):
+        gate.OPT["temp_dirs"] = self.old
+
+    def why(self, cmd):
+        cmd = cmd.replace("T/", self.t + "/").replace("K/", self.keep + "/")
+        self.assertTrue(gate.is_destructive(cmd), cmd)
+        return gate.runs_without_approval(cmd)
+
+    def test_temp_deletes_run(self):
+        for cmd in ("rm T/a.txt", "rm -rf T/work", "rm -rf T/work/", "rm -f T/work/*.txt", "rm -f -- T/a.txt",
+                    "rmdir T/work && rm T/a.txt", "rm -rf T/work T/a.txt; ls T/", "unlink T/a.txt",
+                    "rm -rf T/work 2>/dev/null", "rm -rf T/arm01*", "rm -rf T/not_there/x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.why(cmd), "temp")
+
+    def test_everything_else_is_held(self):
+        for cmd in ("rm K/precious.txt", "rm T/a.txt K/precious.txt", "rm T/a.txt; rm K/precious.txt",
+                    "rm -rf T/../keep", "rm -rf T/work/../../keep", "rm -rf T/", "rm -rf T/*", "rm -rf T/.*",
+                    "rm -rf T/*/x", "rm a.txt", "cd T/ && rm a.txt", "rm", "rm -rf", "rm --no-preserve-root T/a",
+                    'rm "T/a.txt"', "rm $X", "rm T/$X", "rm T/$(echo a)", "rm T/`echo a`", "rm T/{a,b}",
+                    "rm T/a.txt | rm K/x", "rm T/a.txt & rm K/precious.txt", "rm T/a.txt || rm K/x",
+                    "find K/ | xargs rm T/a.txt", "sudo rm T/a.txt", "rm T/a.txt # x", "rm T/a.txt\nrm K/x",
+                    "mv T/a.txt K/", "docker ps; rm T/a.txt", "rm -rf /tmpx/a", "rm ~/x",
+                    "ln -s K/ T/work/l; rm -rf T/work/l/precious.txt",
+                    "cp -a K/ T/new; rm -rf T/new/x", "rm T/a.txt\u202e"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.why(cmd), "")
+
+    def test_links_do_not_lead_out(self):
+        os.symlink(self.keep, self.t + "/elsewhere")
+        self.assertEqual(self.why("rm -rf T/elsewhere/precious.txt"), "")
+        self.assertEqual(self.why("rm -rf T/elsewhere/"), "")
+        self.assertEqual(self.why("rm -rf T/elsewhere/*.txt"), "")
+        self.assertEqual(self.why("rm T/elsewhere"), "temp")          # only the link itself goes
+        os.symlink(self.keep + "/precious.txt", self.t + "/out")
+        self.assertEqual(self.why("echo x > T/out"), "")
+
+    def test_output(self):
+        for cmd in ("grep x /etc/hosts 2>/dev/null", "ls >/dev/null 2>&1", "ls &>/dev/null; echo ok",
+                    "echo hi > T/new.txt", "ls 2> /dev/null | sort"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.why(cmd), "output")
+        for cmd in ("echo hi > K/precious.txt", "ls 2>/dev/null > K/precious.txt", "echo x >/dev/sda",
+                    "echo x > T/../keep/precious.txt", "rm K/x 2>/dev/null", "ls >/dev/null;rm K/x",
+                    "echo x > /dev/nullx", "ln -s K/precious.txt T/z; echo x > T/z"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.why(cmd), "")
+
+    def test_folders_that_are_never_temporary(self):
+        os.symlink(self.keep, self.top + "/fake")
+        os.makedirs(self.top + "/_to_delete/x")
+        gate.OPT["temp_dirs"] = ["/", "/share", "/homeassistant/", "tmp", "/tmp/../share", "", None,
+                                 self.top + "/fake", self.top + "/fake/sub", self.top + "/_to_delete",
+                                 self.top + "/_to_delete/x", self.t + "/"]
+        self.assertEqual(gate.temp_dirs(), [self.t])
+
+    def test_runs_and_is_logged(self):
+        old, gate.is_active = gate.is_active, lambda key: True
+        ran = []
+        ex, gate.execute_command = gate.execute_command, lambda *a, **k: ran.append((a, k)) or gate.tool_text("ok")
+        try:
+            gate.run_gate_tool("gate_run_command", {"command": f"rm -rf {self.t}/work"})
+            held = gate.run_gate_tool("gate_run_command", {"command": f"rm -rf {self.keep}"})
+        finally:
+            gate.is_active, gate.execute_command = old, ex
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(ran[0][1]["no_approval"], "temp")
+        self.assertIn("explanation", json.dumps(held))
+        with open(gate.AUDIT_PATH, encoding="utf-8") as f:
+            self.assertIn(self.t + "/work", f.read().splitlines()[-1])
+
+    def test_status_lists_them(self):
+        old, gate._LAST_ACTUAL = gate._LAST_ACTUAL, {"x": {}}
+        try:
+            self.assertIn(self.t, gate.gate_status_text())
+        finally:
+            gate._LAST_ACTUAL = old
 
 
 if __name__ == "__main__":

@@ -151,6 +151,10 @@ two disagree. With `require_explanation` on (the default) a held command
 without an explanation is refused and the agent is told to add one.
 A held command must fit on the phone (400 characters) and may not contain
 invisible or direction-control characters, so what you read is what runs.
+Two things that match a pattern do not ring the phone: deleting files when
+every path is inside one of `temp_dirs`, and throwing output away
+(`2>/dev/null`) or writing it to a file there. Both are in the command
+history. Anything the gate cannot read with certainty is held as usual.
 The dashboard's *Approve* button works only while exactly one command waits;
 with more, approve each from its own phone notification. *Reject all* always
 works.
@@ -390,6 +394,9 @@ Policy
   mention it (dashboards, labels, categories).
 - `destructive_patterns`: regular expressions (case-insensitive) that make a
   shell command need your approval.
+- `temp_dirs` (`/tmp`, `/share/agent_tmp`): deleting inside these folders runs
+  without asking and is logged. A `_to_delete` folder, a whole mount such as
+  `/share`, and a folder that is really a link are ignored here.
 
 Defences
 - `canary_enabled` (true), `canary_files`: the decoys.
