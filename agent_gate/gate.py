@@ -132,6 +132,8 @@ def load_options():
         "read_tool_exclude": ["ha_get_camera_image"],
         "protected_patterns": ["agent_gate"],
         "destructive_patterns": [],
+        # Deleting inside these folders needs no approval (see runs_without_approval).
+        "temp_dirs": ["/tmp", "/share/agent_tmp"],
         "mechanisms": [],
         "anomaly_enabled": True,
         "anomaly_writes_warn_per_min": 60,
@@ -780,6 +782,101 @@ def reaches_gate_controls(name, arguments):
 
 def is_destructive(command):
     return any(rx.search(command) for rx in DESTRUCTIVE)
+
+
+# -- what runs without asking although a pattern matched ---------------------------
+#
+# Two narrow exceptions, both decided on the text of the command before it runs:
+#   1. throwing output away (2>/dev/null) or writing it to a file in a temp folder;
+#   2. rm / rmdir / unlink whose every path lies inside a temp folder.
+# Anything not understood completely (quotes, variables, $(...), pipes into rm, a
+# link on the way) is held as before. Like the patterns themselves this keeps the
+# owner from being asked about trifles; it is not what confines the shell.
+_NULL_OUT = re.compile(r"(?:\b\d|&)?>>?\s*/dev/null(?=$|[\s;|&)])")
+_FILE_OUT = re.compile(r"(?:\b\d|&)?>>?\s*(/[\w./-]+)(?=$|[\s;|&)])")
+_PLAIN = re.compile(r"[\w./*,:=@%+ ~\t\n;&-]*")
+_RM_OPTION = re.compile(r"-[rRfvd]+|--(recursive|force|verbose|dir)")
+_LINKS = re.compile(r"\b(ln|link|mount|readlink)\b")
+# Never a temp folder, whatever the options say: a whole mount or a system folder.
+_NOT_TEMP = ("/", "/addons", "/homeassistant", "/config", "/share", "/backup", "/ssl", "/media",
+             "/data", "/app", "/etc", "/usr", "/var", "/root", "/home", "/proc", "/sys", "/dev")
+
+
+def temp_dirs():
+    """The temp folders that can be trusted right now: a real folder (or one that does
+    not exist yet) at exactly that path. One that is a link, or lies behind one, is left
+    out, since deleting "inside" it would delete somewhere else."""
+    out = []
+    for d in OPT.get("temp_dirs") or []:
+        d = str(d or "").strip().rstrip("/")
+        if not d.startswith("/") or os.path.normpath(d) != d or d in _NOT_TEMP:
+            continue
+        if any(part == "_to_delete" for part in d.split("/")):      # a trash can is not temporary
+            continue
+        if os.path.realpath(d) == d:
+            out.append(d)
+    return out
+
+
+def _in_temp(path, roots, follow_last):
+    """True when `path` is strictly inside a temp folder. follow_last: a write follows a
+    link in the last component, while rm removes the link itself."""
+    if not path.startswith("/") or ".." in path.split("/"):
+        return False
+    path = os.path.normpath(path)
+    real = os.path.realpath(path) if follow_last else os.path.join(
+        os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    return real not in roots and _under(real, roots)
+
+
+def _temp_delete(segment, roots):
+    words = segment.split()
+    if not words or words[0] not in ("rm", "rmdir", "unlink"):
+        return False
+    paths = []
+    for w in words[1:]:
+        if w == "--":
+            continue
+        if w.startswith("-"):
+            if not _RM_OPTION.fullmatch(w):
+                return False
+            continue
+        paths.append(w)
+    for p in paths:
+        folder, _, last = p.rstrip("/").rpartition("/")
+        if "*" in folder or "~" in p or (p.endswith("/") and os.path.islink(p.rstrip("/"))):
+            return False
+        if "*" in last and folder in roots and not re.match(r"[\w-]{2}", last):
+            return False                    # /tmp/* empties the folder for everyone
+        if not _in_temp(p, roots, False):
+            return False
+    return bool(paths)
+
+
+def runs_without_approval(command):
+    """'' when the owner must be asked, else why not: 'output' or 'temp'. Call it only
+    for a command that is_destructive()."""
+    if _HIDDEN_CHARS.search(command):
+        return ""
+    roots = temp_dirs()
+    links = bool(_LINKS.search(command))
+    rest = _NULL_OUT.sub(" ", command)
+    if not links:
+        rest = _FILE_OUT.sub(lambda m: " " if _in_temp(m.group(1), roots, True) else m.group(0), rest)
+    if not is_destructive(rest):
+        return "output"
+    if links or not _PLAIN.fullmatch(rest):
+        return ""
+    for segment in re.split(r"&&|;|\n", rest):
+        words = segment.split()
+        if "&" in segment:
+            return ""
+        # Beside the delete only commands that show something: another one could put a
+        # link in place after the check and before the delete.
+        if words and not _temp_delete(segment, roots) and (
+                words[0] not in ("ls", "echo", "pwd", "du", "true") or is_destructive(segment)):
+            return ""
+    return "temp"
 
 
 def audit(entry):
@@ -3488,6 +3585,8 @@ GATE_TOOLS = [
                     "Refused while the gate is locked. Destructive commands (delete, move, docker, "
                     "restart ...) are held for the user's approval on their phone: the call returns an "
                     "approval_id; call again with only approval_id once the user approved. "
+                    "Keep temporary files in a temp folder (gate_status lists them): a plain rm of full "
+                    "paths there, without quotes or variables, runs at once and is logged. "
                     "Always pass explanation: the user is not technical and decides by reading it.",
      # A shell can change or delete anything under the mounts and reach the network.
      "annotations": {"title": "Run a shell command (gated)", "readOnlyHint": False,
@@ -3792,12 +3891,13 @@ def gate_status_text():
         else:
             lines.append(f"{m['key']}: closed, running now={a.get('running')}")
     pend = [f"{k}: {v['command'][:100]} ({v['status']})" for k, v in st.get("pending", {}).items()]
+    lines.append("temp folders (deleting there needs no approval): " + (", ".join(temp_dirs()) or "none"))
     lines.append("pending approvals: " + (", ".join(pend) if pend else "none"))
     lines.append("Only the user can open, extend or lock the gate (dashboard or phone).")
     return "\n".join(lines)
 
 
-def execute_command(command, cwd, timeout, approval_id=None):
+def execute_command(command, cwd, timeout, approval_id=None, no_approval=""):
     cwd = cwd or ("/addons" if os.path.isdir("/addons") else "/")
     hide_secret_paths()
     started = time.time()
@@ -3817,7 +3917,8 @@ def execute_command(command, cwd, timeout, approval_id=None):
         wid = STATE.get("window_id")
     _append_jsonl(COMMANDS_PATH, {"ts": iso(now_utc()), "window_id": wid, "command": command,
                                   "cwd": cwd, "rc": rc, "seconds": round(time.time() - started, 1),
-                                  "approval_id": approval_id})
+                                  "approval_id": approval_id,
+                                  **({"no_approval": no_approval} if no_approval else {})})
     if approval_id:
         _append_jsonl(HISTORY_PATH, {"event": "approval_ran", "id": approval_id, "ts": iso(now_utc()), "rc": rc})
     limit = 20000
@@ -4028,7 +4129,12 @@ def run_gate_tool(name, args):
     except Exception:
         timeout = 60
     cwd = args.get("cwd") or None
-    if is_destructive(command):
+    free = runs_without_approval(command) if is_destructive(command) else ""
+    if free == "temp":
+        log(f"temp folder delete without approval: {command[:200]}")
+        audit({"tool": "gate_run_command", "decision": "allow", "reason": "delete inside a temp folder",
+               "mode": STATE["mode"], "command": command[:400]})
+    if is_destructive(command) and not free:
         # The phone shows the command as the user reads it: nothing may hide after
         # the cut-off, and no invisible character may reorder what is on screen.
         if len(command) > APPROVAL_MAX_CHARS:
@@ -4087,7 +4193,7 @@ def run_gate_tool(name, args):
         return tool_text(f"HELD for user approval (destructive pattern). approval_id={pid}. "
                          f"The user has {OPT.get('approval_timeout_minutes', 3)} minutes to approve on their "
                          f"phone. Tell the user, wait, then call gate_run_command with approval_id only.")
-    return execute_command(command, cwd, timeout)
+    return execute_command(command, cwd, timeout, no_approval=free)
 
 
 # --------------------------------------------------------------------------

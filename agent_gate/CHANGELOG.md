@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.2
+
+- **Fewer approval requests.** Two kinds of command no longer ring the phone:
+  - deleting (`rm`, `rmdir`, `unlink`) when every path is inside a temporary
+    folder. It runs at once and is written to the command history and the audit
+    log. New option `temp_dirs`, by default `/tmp` and `/share/agent_tmp`;
+  - throwing output away (`2>/dev/null`), which the `>\s*/` pattern took for
+    overwriting a file, and writing output to a file in a temporary folder.
+- Every other deletion is held as before, `_to_delete` folders included. So is
+  anything the gate cannot read with certainty: quotes, variables, a link on the
+  way, or a wildcard that would empty a whole temporary folder.
+
 ## 0.7.1
 
 - **Secret helpers stay hidden.** The state of an entity whose name says it

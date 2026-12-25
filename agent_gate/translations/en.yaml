@@ -50,6 +50,9 @@ configuration:
   destructive_patterns:
     name: Destructive command patterns
     description: Shell commands matching these regular expressions need your approval on the phone before they run.
+  temp_dirs:
+    name: Temporary folders
+    description: Deleting inside these folders runs without your approval and is written to the command history. Every other deletion still waits for you.
   anomaly_enabled:
     name: Behaviour monitor
     description: Watch the rate of write and delete tool calls in an open window. Many writes only warn; a burst of deletions, removals or stops locks every mechanism. Thresholds double in an "until I close" window.
